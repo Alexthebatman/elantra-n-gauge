@@ -44,7 +44,8 @@ static constexpr uint32_t BUTTON_RUNAWAY_WINDOW_MS = 1800u;
 static constexpr uint8_t BUTTON_RUNAWAY_MAX_ACTIONS = 6u;
 static constexpr uint32_t BUTTON_RUNAWAY_UNLOCK_MS = 1000u;
 static constexpr uint32_t CONFIG_HOLD_MS = 2500u;
-static constexpr char GAUGE_FW_VERSION[] = "2026.11.01-r6-ota-entry-fix";
+static constexpr uint32_t INITIAL_SNAPSHOT_TIMEOUT_MS = 3500u;
+static constexpr char GAUGE_FW_VERSION[] = "2026.11.01-r7-clean-start-ign";
 
 // The ELM327 BLE service. Standard Veepeak/vLinker/most BLE OBD dongles expose
 // data over the 0xFFF0 service (write 0xFFF2 / notify 0xFFF1). We connect to
@@ -119,6 +120,8 @@ static lv_obj_t *img_boot_logo;
 static lv_obj_t *scr_config;
 static lv_obj_t *label_config_password;
 static bool transitionedToGauge = false;
+static bool initialSnapshotPending = false;
+static uint32_t initialSnapshotStartedMs = 0;
 
 // Persistent text buffers. lv_label_set_text_static() points directly at these,
 // avoiding LVGL text reallocations while the gauge is running.
@@ -1307,6 +1310,8 @@ static void markDisconnected() {
   resetRx();
 
   transitionedToGauge = false;
+  initialSnapshotPending = false;
+  initialSnapshotStartedMs = 0;
   lv_scr_load(scr_boot);
 }
 
@@ -1656,10 +1661,10 @@ static void configureSinglePageStatic() {
 static void formatIgnitionFixed(char *out, size_t outLen, int16_t halfDeg) {
   const bool negative = halfDeg < 0;
   const uint16_t mag = (uint16_t)(negative ? -halfDeg : halfDeg);
-  // Always render sign + two integer digits so the visible number does not
-  // walk left/right as timing crosses 10 degrees or zero. Examples:
-  //   +04.5°  +14.5°  -04.0°
-  snprintf(out, outLen, "%c%02u.%u\xC2\xB0",
+  // Keep the label itself fixed-width and center-aligned, but do NOT zero-pad
+  // the integer part. Zero padding made +2.0° look like "+0.2.0" on the
+  // tiny display. Examples now render naturally: +2.0°, +5.0°, +14.5°, -4.0°.
+  snprintf(out, outLen, "%c%u.%u\xC2\xB0",
            negative ? '-' : '+',
            (unsigned)(mag / 2),
            (unsigned)((mag & 1u) ? 5 : 0));
@@ -1804,6 +1809,33 @@ static void forceCurrentPageRequestDue(uint32_t now) {
     case GAUGE_BATTERY: makeDue(REQ_BATTERY, now); break;
     default: break;
   }
+}
+
+static void showCurrentScreen();
+
+static bool initialHomeSnapshotReady() {
+  // Home needs all of these values for a coherent first frame. BARO is included
+  // because BOOST depends on MAP - BARO. If an adapter/ECU never supplies one
+  // PID, INITIAL_SNAPSHOT_TIMEOUT_MS still guarantees we reveal the gauge.
+  return sensors.rpmValid &&
+         sensors.mapValid && sensors.baroValid &&
+         sensors.iatValid && sensors.ambientValid &&
+         sensors.coolantValid && sensors.sparkValid &&
+         sensors.batteryValid;
+}
+
+static void maybeRevealInitialGauge(uint32_t now) {
+  if (!initialSnapshotPending || transitionedToGauge || !obdConnected) return;
+
+  const bool ready = initialHomeSnapshotReady();
+  const bool timedOut = (uint32_t)(now - initialSnapshotStartedMs) >= INITIAL_SNAPSHOT_TIMEOUT_MS;
+  if (!ready && !timedOut) return;
+
+  initialSnapshotPending = false;
+  transitionedToGauge = true;
+  currentGauge = GAUGE_OVERVIEW;
+  DBG_PRINTF("[UI] Initial snapshot %s; revealing Home\n", ready ? "ready" : "timeout");
+  showCurrentScreen();
 }
 
 static void showCurrentScreen() {
@@ -2083,13 +2115,21 @@ void loop() {
     if ((uint32_t)(now - lastConnectAttempt) >= RECONNECT_INTERVAL_MS) {
       lastConnectAttempt = now;
       if (tryConnectOBD()) {
-        transitionedToGauge = true;
-        showCurrentScreen();
+        // Keep the N boot screen visible while the first complete Home snapshot
+        // arrives. This avoids showing a half-populated screen that is rapidly
+        // rewritten PID-by-PID during startup, which was causing transient
+        // malformed-looking labels on the physical rotated AMOLED.
+        transitionedToGauge = false;
+        initialSnapshotPending = true;
+        initialSnapshotStartedMs = now;
+        currentGauge = GAUGE_OVERVIEW;
+        uiDirty = DIRTY_ALL;
         startRequest(REQ_RPM);
       }
     }
   } else {
     serviceOBD(now);
+    maybeRevealInitialGauge(now);
   }
 
   renderVisibleUi();
