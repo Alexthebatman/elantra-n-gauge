@@ -44,7 +44,7 @@ static constexpr uint32_t BUTTON_RUNAWAY_WINDOW_MS = 1800u;
 static constexpr uint8_t BUTTON_RUNAWAY_MAX_ACTIONS = 6u;
 static constexpr uint32_t BUTTON_RUNAWAY_UNLOCK_MS = 1000u;
 static constexpr uint32_t CONFIG_HOLD_MS = 2500u;
-static constexpr char GAUGE_FW_VERSION[] = "2026.10.26-r5-stable-buttons-ui";
+static constexpr char GAUGE_FW_VERSION[] = "2026.11.01-r6-ota-entry-fix";
 
 // The ELM327 BLE service. Standard Veepeak/vLinker/most BLE OBD dongles expose
 // data over the 0xFFF0 service (write 0xFFF2 / notify 0xFFF1). We connect to
@@ -1581,33 +1581,29 @@ static void enterConfigMode() {
   rotateConfigCsrfToken();
   DBG_PRINTLN("[CONFIG] Entering Wi-Fi setup mode");
 
-  // Wi-Fi and BLE share the ESP32-S3 radio. Configuration is intentionally a
-  // parked, exclusive mode: stop OBD/BLE completely and reboot after saving.
-  if (obdConnected) {
-    markDisconnected();
-  } else if (obdClient && obdClient->isConnected()) {
-    obdClient->disconnect();
-  }
+  // R6: Do NOT disconnect/deinitialize NimBLE here. On some ESP32-S3/NimBLE
+  // states the teardown can block before Wi-Fi is ever started, which leaves
+  // the last gauge frame frozen and makes the OTA AP appear to be missing.
+  // Config mode is terminal until reboot, so simply stop all OBD transactions
+  // and leave the BLE stack idle. Wi-Fi/BLE coexistence is handled by ESP32.
   obdConnected = false;
   requestInFlight = false;
   inFlightRequest = REQ_NONE;
-  obdWrite = nullptr;
-  obdNotify = nullptr;
   resetRx();
 
-  NimBLEDevice::deinit(true);
-
-  WiFi.mode(WIFI_AP);
-  delay(50);
-  const bool apStarted = WiFi.softAP(CONFIG_AP_SSID, configApPassword);
-  startConfigServer();
-
+  // Show setup UI BEFORE touching Wi-Fi so the button hold always gives
+  // immediate visual feedback even if AP startup is delayed or fails.
   if (label_config_password) {
     lv_label_set_text_fmt(label_config_password, "Password: %s", configApPassword);
   }
   lv_scr_load(scr_config);
   lv_obj_invalidate(scr_config);
   lv_timer_handler();
+
+  WiFi.mode(WIFI_AP);
+  delay(50);
+  const bool apStarted = WiFi.softAP(CONFIG_AP_SSID, configApPassword);
+  startConfigServer();
 
   DBG_PRINTF("[CONFIG] AP %s, IP %s\n",
              apStarted ? "started" : "FAILED",
