@@ -11,6 +11,7 @@
 #include <Update.h>
 #include <Wire.h>
 #include <esp_system.h>
+#include <stdarg.h>
 
 // ============================================================================
 // Elantra N Gauge - FULL UI / FAST CORE
@@ -36,16 +37,15 @@
 static constexpr uint8_t TCA9554_ADDR = 0x20;
 static constexpr uint8_t TCA9554_INPUT_REG = 0x00;
 static constexpr uint8_t TCA9554_PWR_MASK = (1u << 4);
-static constexpr uint32_t BUTTON_DEBOUNCE_MS = 25u;
-static constexpr uint32_t BUTTON_REARM_RELEASE_MS = 120u;
-static constexpr uint32_t BUTTON_ACTION_COOLDOWN_MS = 120u;
-static constexpr uint32_t LEFT_NAV_BOOT_LOCKOUT_MS = 12000u;
-static constexpr uint32_t BUTTON_RUNAWAY_WINDOW_MS = 1800u;
-static constexpr uint8_t BUTTON_RUNAWAY_MAX_ACTIONS = 6u;
-static constexpr uint32_t BUTTON_RUNAWAY_UNLOCK_MS = 1000u;
+static constexpr uint32_t BUTTON_DEBOUNCE_MS = 40u;
+static constexpr uint32_t BUTTON_REARM_RELEASE_MS = 80u;
+static constexpr uint32_t BUTTON_ACTION_COOLDOWN_MS = 0u;
+static constexpr uint32_t BUTTON_RUNAWAY_WINDOW_MS = 900u;
+static constexpr uint8_t BUTTON_RUNAWAY_MAX_ACTIONS = 7u;
+static constexpr uint32_t BUTTON_RUNAWAY_UNLOCK_MS = 350u;
 static constexpr uint32_t CONFIG_HOLD_MS = 2500u;
 static constexpr uint32_t INITIAL_SNAPSHOT_TIMEOUT_MS = 3500u;
-static constexpr char GAUGE_FW_VERSION[] = "2026.11.01-r7-clean-start-ign";
+static constexpr char GAUGE_FW_VERSION[] = "2026.12.06-r8-stable-input-render-peak";
 
 // The ELM327 BLE service. Standard Veepeak/vLinker/most BLE OBD dongles expose
 // data over the 0xFFF0 service (write 0xFFF2 / notify 0xFFF1). We connect to
@@ -367,15 +367,20 @@ static inline int16_t roundedF(int16_t f10) {
 }
 
 static inline int16_t boostPsi10() {
+  // Pure conversion only. Peak tracking is intentionally NOT tied to rendering;
+  // it is updated immediately whenever fresh MAP/BARO data reaches the sensor cache.
   if (!sensors.mapValid || !sensors.baroValid) return 0;
   const int16_t deltaKpa = (int16_t)sensors.mapKpa - (int16_t)sensors.baroKpa;
   // 1 kPa = 0.1450377 psi => psi*10 ~= kPa * 1.450377.
   const int32_t scaled = (int32_t)deltaKpa * 145;
-  const int16_t psi10 = (int16_t)((scaled >= 0) ? ((scaled + 50) / 100)
-                                                : ((scaled - 50) / 100));
-  // Track the session peak wherever boost is computed (boost page + overview).
+  return (int16_t)((scaled >= 0) ? ((scaled + 50) / 100)
+                                  : ((scaled - 50) / 100));
+}
+
+static inline void updateBoostPeakFromSensors() {
+  if (!sensors.mapValid || !sensors.baroValid) return;
+  const int16_t psi10 = boostPsi10();
   if (psi10 > boostPeakPsi10) boostPeakPsi10 = psi10;
-  return psi10;
 }
 
 static inline uint8_t redOf(uint32_t c)   { return (uint8_t)((c >> 16) & 0xFF); }
@@ -513,11 +518,48 @@ static void configureFixedLabel(lv_obj_t *label, lv_coord_t width, lv_text_align
   lv_obj_set_style_text_align(label, align, 0);
 }
 
-static void setDynamicText(lv_obj_t *label, char *persistentBuffer) {
-  // Invalidate before changing the backing memory. All dynamic labels have a
-  // fixed width, so old and new glyphs redraw inside a stable rectangle.
+// Every live numeric field uses the same fixed-rectangle renderer. This avoids
+// one-off redraw behavior for IAT delta, ignition, RPM, boost, etc.
+static void configureDynamicValueLabel(lv_obj_t *label, lv_coord_t width, lv_coord_t height,
+                                       lv_text_align_t align) {
+  lv_obj_set_size(label, width, height);
+  lv_obj_set_style_text_align(label, align, 0);
+  lv_label_set_long_mode(label, LV_LABEL_LONG_CLIP);
+  lv_obj_set_style_bg_color(label, lv_color_black(), 0);
+  lv_obj_set_style_bg_opa(label, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width(label, 0, 0);
+  lv_obj_set_style_pad_all(label, 0, 0);
+}
+
+static void drawDynamicValue(lv_obj_t *label,
+                             char *backingBuffer,
+                             size_t backingCapacity,
+                             uint32_t rgb,
+                             const char *format,
+                             ...) {
+  if (!label || !backingBuffer || backingCapacity == 0 || !format) return;
+
+  char nextText[48];
+  va_list args;
+  va_start(args, format);
+  vsnprintf(nextText, sizeof(nextText), format, args);
+  va_end(args);
+  nextText[sizeof(nextText) - 1] = '\0';
+
+  // Invalidate while the OLD backing text is still intact. Earlier firmware
+  // formatted into the backing buffer first, which meant LVGL sometimes saw
+  // changed text during a partial rotated redraw.
   lv_obj_invalidate(label);
-  lv_label_set_text_static(label, persistentBuffer);
+
+  if (strncmp(backingBuffer, nextText, backingCapacity) != 0) {
+    snprintf(backingBuffer, backingCapacity, "%s", nextText);
+    lv_label_set_text_static(label, backingBuffer);
+  }
+
+  lv_obj_set_style_text_color(label, lv_color_hex(rgb), 0);
+
+  // Redraw one fixed opaque rectangle for every live value update.
+  lv_obj_invalidate(label);
 }
 
 static void buildBootScreen() {
@@ -606,7 +648,7 @@ static void buildSingleGaugeScreen() {
   lv_obj_align(label_main_unit, LV_ALIGN_CENTER, 0, -72);
 
   label_main_value = lv_label_create(scr_single);
-  configureFixedLabel(label_main_value, 360, LV_TEXT_ALIGN_CENTER);
+  configureDynamicValueLabel(label_main_value, 360, 60, LV_TEXT_ALIGN_CENTER);
   lv_label_set_text_static(label_main_value, mainValueText);
   lv_obj_set_style_text_color(label_main_value, lv_color_white(), 0);
   lv_obj_set_style_text_font(label_main_value, &lv_font_montserrat_48, 0);
@@ -624,21 +666,21 @@ static void buildSingleGaugeScreen() {
   lv_obj_add_flag(iat_divider, LV_OBJ_FLAG_HIDDEN);
 
   label_status = lv_label_create(scr_single);
-  configureFixedLabel(label_status, 350, LV_TEXT_ALIGN_CENTER);
-  lv_label_set_text_static(label_status, "");
+  configureDynamicValueLabel(label_status, 350, 36, LV_TEXT_ALIGN_CENTER);
+  lv_label_set_text_static(label_status, statusText);
   lv_obj_set_style_text_color(label_status, lv_color_white(), 0);
   lv_obj_set_style_text_font(label_status, &lv_font_montserrat_28, 0);
   lv_obj_align(label_status, LV_ALIGN_CENTER, 0, 52);
 
   label_extra = lv_label_create(scr_single);
-  configureFixedLabel(label_extra, 350, LV_TEXT_ALIGN_CENTER);
-  lv_label_set_text_static(label_extra, "");
+  configureDynamicValueLabel(label_extra, 350, 32, LV_TEXT_ALIGN_CENTER);
+  lv_label_set_text_static(label_extra, extraText);
   lv_obj_set_style_text_color(label_extra, lv_color_white(), 0);
   lv_obj_set_style_text_font(label_extra, &lv_font_montserrat_24, 0);
   lv_obj_align(label_extra, LV_ALIGN_CENTER, 0, 84);
 
   label_rpm_bottom = lv_label_create(scr_single);
-  configureFixedLabel(label_rpm_bottom, 250, LV_TEXT_ALIGN_CENTER);
+  configureDynamicValueLabel(label_rpm_bottom, 250, 36, LV_TEXT_ALIGN_CENTER);
   lv_label_set_text_static(label_rpm_bottom, singleRpmText);
   lv_obj_set_style_text_color(label_rpm_bottom, lv_color_white(), 0);
   lv_obj_set_style_text_font(label_rpm_bottom, &lv_font_montserrat_28, 0);
@@ -686,7 +728,7 @@ static void buildOverviewScreen() {
     lv_obj_align(ov_rows[i][0], LV_ALIGN_CENTER, colX[col], rowY[row] - 18);
 
     ov_rows[i][1] = lv_label_create(scr_overview);
-    configureFixedLabel(ov_rows[i][1], 175, LV_TEXT_ALIGN_CENTER);
+    configureDynamicValueLabel(ov_rows[i][1], 175, 40, LV_TEXT_ALIGN_CENTER);
     lv_label_set_text_static(ov_rows[i][1], overviewValueText[i]);
     lv_obj_set_style_text_color(ov_rows[i][1], lv_color_white(), 0);
     lv_obj_set_style_text_font(ov_rows[i][1], &lv_font_montserrat_32, 0);
@@ -694,7 +736,7 @@ static void buildOverviewScreen() {
   }
 
   ov_rpm_label = lv_label_create(scr_overview);
-  configureFixedLabel(ov_rpm_label, 250, LV_TEXT_ALIGN_CENTER);
+  configureDynamicValueLabel(ov_rpm_label, 250, 36, LV_TEXT_ALIGN_CENTER);
   lv_label_set_text_static(ov_rpm_label, overviewRpmText);
   lv_obj_set_style_text_color(ov_rpm_label, lv_color_white(), 0);
   lv_obj_set_style_text_font(ov_rpm_label, &lv_font_montserrat_28, 0);
@@ -975,6 +1017,11 @@ static ObdRequest chooseNextRequest(uint32_t now) {
   // least half of all transactions and often much more on slow-changing pages.
   if (lastCompletedRequest != REQ_RPM) return REQ_RPM;
 
+  // Peak boost is a logger function, not a Boost-page function. Keep MAP fresh
+  // no matter which page the driver is viewing.
+  if (!sensors.baroValid) return REQ_BARO;
+  if (!sensors.mapValid || due(REQ_MAP, now, 100u)) return REQ_MAP;
+
   const ObdRequest visible = chooseVisibleSecondary(now);
   if (visible != REQ_NONE) return visible;
 
@@ -1026,7 +1073,10 @@ static void updateMap(uint8_t kpa) {
   if (validityChanged || sensors.mapKpa != kpa) {
     sensors.mapKpa = kpa;
     sensors.mapValid = true;
+    updateBoostPeakFromSensors();
     uiDirty |= DIRTY_MAP;
+  } else {
+    updateBoostPeakFromSensors();
   }
 }
 
@@ -1036,7 +1086,10 @@ static void updateBaro(uint8_t kpa) {
   if (validityChanged || sensors.baroKpa != kpa) {
     sensors.baroKpa = kpa;
     sensors.baroValid = true;
+    updateBoostPeakFromSensors();
     uiDirty |= DIRTY_BARO;
+  } else {
+    updateBoostPeakFromSensors();
   }
 }
 
@@ -1312,6 +1365,7 @@ static void markDisconnected() {
   transitionedToGauge = false;
   initialSnapshotPending = false;
   initialSnapshotStartedMs = 0;
+  currentGauge = GAUGE_OVERVIEW;
   lv_scr_load(scr_boot);
 }
 
@@ -1619,51 +1673,60 @@ static void enterConfigMode() {
 // UI rendering - event driven only
 // ----------------------------------------------------------------------------
 static void updateRpmObjects(lv_obj_t *arc, lv_obj_t *label, char *textBuffer, size_t textCapacity) {
-  uint16_t rpm = sensors.rpmValid ? sensors.rpm : 0;
+  const uint16_t rpm = sensors.rpmValid ? sensors.rpm : 0;
   uint16_t arcRpm = rpm;
   if (arcRpm < 500) arcRpm = 500;
   if (arcRpm > 7000) arcRpm = 7000;
 
-  if (sensors.rpmValid) snprintf(textBuffer, textCapacity, "%u RPM", (unsigned)rpm);
-  else snprintf(textBuffer, textCapacity, "-- RPM");
-
-  setDynamicText(label, textBuffer);
-  lv_arc_set_value(arc, arcRpm);
-
   const uint32_t c = colorForRPM(rpm);
+  if (sensors.rpmValid) {
+    drawDynamicValue(label, textBuffer, textCapacity, c, "%u RPM", (unsigned)rpm);
+  } else {
+    drawDynamicValue(label, textBuffer, textCapacity, c, "-- RPM");
+  }
+
+  lv_arc_set_value(arc, arcRpm);
   lv_obj_set_style_arc_color(arc, lv_color_hex(c), LV_PART_INDICATOR);
-  lv_obj_set_style_text_color(label, lv_color_hex(c), 0);
 }
 
 static void setMainInvalid() {
-  lv_label_set_text_static(label_main_value, "--");
-  lv_label_set_text_static(label_status, "NO DATA");
-  lv_obj_set_style_text_color(label_main_value, lv_color_white(), 0);
-  lv_obj_set_style_text_color(label_status, lv_color_white(), 0);
+  drawDynamicValue(label_main_value, mainValueText, sizeof(mainValueText), 0xFFFFFF, "--");
+  drawDynamicValue(label_status, statusText, sizeof(statusText), 0xFFFFFF, "NO DATA");
+  drawDynamicValue(label_extra, extraText, sizeof(extraText), 0xFFFFFF, "");
 }
 
 static void configureSinglePageStatic() {
   lv_obj_add_flag(iat_divider, LV_OBJ_FLAG_HIDDEN);
-  lv_label_set_text_static(label_status, "");
-  lv_label_set_text_static(label_extra, "");
+  drawDynamicValue(label_status, statusText, sizeof(statusText), 0xFFFFFF, "");
+  drawDynamicValue(label_extra, extraText, sizeof(extraText), 0xFFFFFF, "");
   lv_obj_set_style_text_font(label_status, &lv_font_montserrat_28, 0);
   lv_obj_set_style_text_font(label_extra, &lv_font_montserrat_24, 0);
+
   switch (currentGauge) {
-    case GAUGE_BOOST: lv_label_set_text_static(label_main_unit, "BOOST"); break;
-    case GAUGE_IAT: lv_label_set_text_static(label_main_unit, "IAT"); lv_obj_clear_flag(iat_divider, LV_OBJ_FLAG_HIDDEN); break;
-    case GAUGE_COOLANT: lv_label_set_text_static(label_main_unit, "COOLANT"); break;
-    case GAUGE_SPARK: lv_label_set_text_static(label_main_unit, "IGN"); break;
-    case GAUGE_BATTERY: lv_label_set_text_static(label_main_unit, "BATT"); break;
-    default: break;
+    case GAUGE_BOOST:
+      lv_label_set_text_static(label_main_unit, "BOOST");
+      break;
+    case GAUGE_IAT:
+      lv_label_set_text_static(label_main_unit, "IAT");
+      lv_obj_clear_flag(iat_divider, LV_OBJ_FLAG_HIDDEN);
+      break;
+    case GAUGE_COOLANT:
+      lv_label_set_text_static(label_main_unit, "COOLANT");
+      break;
+    case GAUGE_SPARK:
+      lv_label_set_text_static(label_main_unit, "IGN");
+      break;
+    case GAUGE_BATTERY:
+      lv_label_set_text_static(label_main_unit, "BATT");
+      break;
+    default:
+      break;
   }
 }
 
 static void formatIgnitionFixed(char *out, size_t outLen, int16_t halfDeg) {
   const bool negative = halfDeg < 0;
   const uint16_t mag = (uint16_t)(negative ? -halfDeg : halfDeg);
-  // Keep the label itself fixed-width and center-aligned, but do NOT zero-pad
-  // the integer part. Zero padding made +2.0° look like "+0.2.0" on the
-  // tiny display. Examples now render naturally: +2.0°, +5.0°, +14.5°, -4.0°.
   snprintf(out, outLen, "%c%u.%u\xC2\xB0",
            negative ? '-' : '+',
            (unsigned)(mag / 2),
@@ -1671,99 +1734,178 @@ static void formatIgnitionFixed(char *out, size_t outLen, int16_t halfDeg) {
 }
 
 static void renderSingleValue() {
+  char next[32];
+
   switch (currentGauge) {
     case GAUGE_BOOST: {
-      if (!sensors.mapValid || !sensors.baroValid) { setMainInvalid(); return; }
+      if (!sensors.mapValid || !sensors.baroValid) {
+        setMainInvalid();
+        return;
+      }
+
       const int16_t psi10 = boostPsi10();
-      snprintf(mainValueText, sizeof(mainValueText), "%d.%u PSI", (int)(psi10 / 10), (unsigned)abs(psi10 % 10));
-      setDynamicText(label_main_value, mainValueText);
-      lv_obj_set_style_text_color(label_main_value, lv_color_white(), 0);
       const int16_t pk = boostPeakPsi10;
-      snprintf(extraText, sizeof(extraText), "PEAK %d.%u PSI", (int)(pk / 10), (unsigned)abs(pk % 10));
-      setDynamicText(label_extra, extraText);
+
+      drawDynamicValue(label_main_value, mainValueText, sizeof(mainValueText), 0xFFFFFF,
+                       "%d.%u PSI", (int)(psi10 / 10), (unsigned)abs(psi10 % 10));
+      drawDynamicValue(label_status, statusText, sizeof(statusText), 0xFFFFFF, "");
+      drawDynamicValue(label_extra, extraText, sizeof(extraText), 0xFFFFFF,
+                       "PEAK %d.%u PSI", (int)(pk / 10), (unsigned)abs(pk % 10));
       break;
     }
+
     case GAUGE_IAT: {
-      if (sensors.iatValid) snprintf(mainValueText, sizeof(mainValueText), "%d\xC2\xB0""F", roundedF(sensors.iatF10));
-      else snprintf(mainValueText, sizeof(mainValueText), "--");
-      setDynamicText(label_main_value, mainValueText);
-      lv_obj_set_style_text_color(label_main_value, lv_color_white(), 0);
+      if (sensors.iatValid) {
+        drawDynamicValue(label_main_value, mainValueText, sizeof(mainValueText), 0xFFFFFF,
+                         "%d\xC2\xB0""F", roundedF(sensors.iatF10));
+      } else {
+        drawDynamicValue(label_main_value, mainValueText, sizeof(mainValueText), 0xFFFFFF, "--");
+      }
+
       if (sensors.iatValid && sensors.ambientValid) {
         const int16_t delta10 = sensors.iatF10 - sensors.ambientF10;
         const int16_t delta = roundedF(delta10);
-        if (delta >= 0) snprintf(statusText, sizeof(statusText), "DELTA +%d\xC2\xB0", delta);
-        else snprintf(statusText, sizeof(statusText), "DELTA %d\xC2\xB0", delta);
-        setDynamicText(label_status, statusText);
-        lv_obj_set_style_text_color(label_status, lv_color_hex(colorForIATDelta(delta10)), 0);
+        if (delta >= 0) {
+          drawDynamicValue(label_status, statusText, sizeof(statusText), colorForIATDelta(delta10),
+                           "DELTA +%d\xC2\xB0", delta);
+        } else {
+          drawDynamicValue(label_status, statusText, sizeof(statusText), colorForIATDelta(delta10),
+                           "DELTA %d\xC2\xB0", delta);
+        }
       } else {
-        snprintf(statusText, sizeof(statusText), "DELTA --"); setDynamicText(label_status, statusText);
-        lv_obj_set_style_text_color(label_status, lv_color_white(), 0);
+        drawDynamicValue(label_status, statusText, sizeof(statusText), 0xFFFFFF, "DELTA --");
       }
-      if (sensors.ambientValid) snprintf(extraText, sizeof(extraText), "AMB %d\xC2\xB0", roundedF(sensors.ambientF10));
-      else snprintf(extraText, sizeof(extraText), "AMB --");
-      setDynamicText(label_extra, extraText);
+
+      if (sensors.ambientValid) {
+        drawDynamicValue(label_extra, extraText, sizeof(extraText), 0xFFFFFF,
+                         "AMB %d\xC2\xB0", roundedF(sensors.ambientF10));
+      } else {
+        drawDynamicValue(label_extra, extraText, sizeof(extraText), 0xFFFFFF, "AMB --");
+      }
       break;
     }
+
     case GAUGE_COOLANT: {
-      if (!sensors.coolantValid) { setMainInvalid(); return; }
-      snprintf(mainValueText, sizeof(mainValueText), "%d\xC2\xB0""F", roundedF(sensors.coolantF10));
-      setDynamicText(label_main_value, mainValueText);
-      lv_obj_set_style_text_color(label_main_value, lv_color_hex(colorForCoolant(sensors.coolantF10)), 0);
+      if (!sensors.coolantValid) {
+        setMainInvalid();
+        return;
+      }
+      drawDynamicValue(label_main_value, mainValueText, sizeof(mainValueText),
+                       colorForCoolant(sensors.coolantF10),
+                       "%d\xC2\xB0""F", roundedF(sensors.coolantF10));
+      drawDynamicValue(label_status, statusText, sizeof(statusText), 0xFFFFFF, "");
+      drawDynamicValue(label_extra, extraText, sizeof(extraText), 0xFFFFFF, "");
       break;
     }
+
     case GAUGE_SPARK: {
-      if (!sensors.sparkValid) { setMainInvalid(); return; }
-      formatIgnitionFixed(mainValueText, sizeof(mainValueText), sensors.sparkHalfDeg);
-      setDynamicText(label_main_value, mainValueText);
-      // Reassert the fixed geometry on every update. This keeps the value
-      // optically anchored even when the text changes rapidly.
-      configureFixedLabel(label_main_value, 360, LV_TEXT_ALIGN_CENTER);
-      lv_obj_align(label_main_value, LV_ALIGN_CENTER, 0, -20);
-      lv_obj_set_style_text_color(label_main_value, lv_color_white(), 0);
+      if (!sensors.sparkValid) {
+        setMainInvalid();
+        return;
+      }
+      formatIgnitionFixed(next, sizeof(next), sensors.sparkHalfDeg);
+      drawDynamicValue(label_main_value, mainValueText, sizeof(mainValueText), 0xFFFFFF, "%s", next);
+      drawDynamicValue(label_status, statusText, sizeof(statusText), 0xFFFFFF, "");
+      drawDynamicValue(label_extra, extraText, sizeof(extraText), 0xFFFFFF, "");
       break;
     }
+
     case GAUGE_BATTERY: {
-      if (!sensors.batteryValid) { setMainInvalid(); return; }
-      const uint16_t mv=sensors.batteryMv;
-      snprintf(mainValueText, sizeof(mainValueText), "%u.%u V", (unsigned)(mv/1000), (unsigned)((mv%1000)/100));
-      setDynamicText(label_main_value, mainValueText);
-      lv_obj_set_style_text_color(label_main_value, lv_color_hex(colorForBattery(mv)), 0);
+      if (!sensors.batteryValid) {
+        setMainInvalid();
+        return;
+      }
+      const uint16_t mv = sensors.batteryMv;
+      drawDynamicValue(label_main_value, mainValueText, sizeof(mainValueText), colorForBattery(mv),
+                       "%u.%u V", (unsigned)(mv / 1000), (unsigned)((mv % 1000) / 100));
+      drawDynamicValue(label_status, statusText, sizeof(statusText), 0xFFFFFF, "");
+      drawDynamicValue(label_extra, extraText, sizeof(extraText), 0xFFFFFF, "");
       break;
     }
-    default: break;
+
+    default:
+      break;
   }
 }
 
 static void renderOverviewValue(uint8_t row) {
+  char next[24];
+
   switch (row) {
     case 0: {
-      if (sensors.mapValid && sensors.baroValid) { const int16_t p=boostPsi10(); snprintf(overviewValueText[0],sizeof(overviewValueText[0]),"%d.%u",(int)(p/10),(unsigned)abs(p%10)); }
-      else snprintf(overviewValueText[0],sizeof(overviewValueText[0]),"--");
-      lv_obj_set_style_text_color(ov_rows[0][1],lv_color_white(),0); setDynamicText(ov_rows[0][1],overviewValueText[0]); break;
+      if (sensors.mapValid && sensors.baroValid) {
+        const int16_t p = boostPsi10();
+        drawDynamicValue(ov_rows[0][1], overviewValueText[0], sizeof(overviewValueText[0]), 0xFFFFFF,
+                         "%d.%u", (int)(p / 10), (unsigned)abs(p % 10));
+      } else {
+        drawDynamicValue(ov_rows[0][1], overviewValueText[0], sizeof(overviewValueText[0]), 0xFFFFFF, "--");
+      }
+      break;
     }
+
     case 1: {
-      if (sensors.iatValid) snprintf(overviewValueText[1],sizeof(overviewValueText[1]),"%d\xC2\xB0",roundedF(sensors.iatF10)); else snprintf(overviewValueText[1],sizeof(overviewValueText[1]),"--");
-      lv_obj_set_style_text_color(ov_rows[1][1],lv_color_white(),0); setDynamicText(ov_rows[1][1],overviewValueText[1]); break;
+      if (sensors.iatValid) {
+        drawDynamicValue(ov_rows[1][1], overviewValueText[1], sizeof(overviewValueText[1]), 0xFFFFFF,
+                         "%d\xC2\xB0", roundedF(sensors.iatF10));
+      } else {
+        drawDynamicValue(ov_rows[1][1], overviewValueText[1], sizeof(overviewValueText[1]), 0xFFFFFF, "--");
+      }
+      break;
     }
+
     case 2: {
-      if (sensors.iatValid && sensors.ambientValid) { const int16_t d10=sensors.iatF10-sensors.ambientF10; const int16_t d=roundedF(d10); if(d>=0)snprintf(overviewValueText[2],sizeof(overviewValueText[2]),"+%d\xC2\xB0",d);else snprintf(overviewValueText[2],sizeof(overviewValueText[2]),"%d\xC2\xB0",d); lv_obj_set_style_text_color(ov_rows[2][1],lv_color_hex(colorForIATDelta(d10)),0); }
-      else { snprintf(overviewValueText[2],sizeof(overviewValueText[2]),"--"); lv_obj_set_style_text_color(ov_rows[2][1],lv_color_white(),0); }
-      setDynamicText(ov_rows[2][1],overviewValueText[2]); break;
+      if (sensors.iatValid && sensors.ambientValid) {
+        const int16_t d10 = sensors.iatF10 - sensors.ambientF10;
+        const int16_t d = roundedF(d10);
+        if (d >= 0) {
+          drawDynamicValue(ov_rows[2][1], overviewValueText[2], sizeof(overviewValueText[2]),
+                           colorForIATDelta(d10), "+%d\xC2\xB0", d);
+        } else {
+          drawDynamicValue(ov_rows[2][1], overviewValueText[2], sizeof(overviewValueText[2]),
+                           colorForIATDelta(d10), "%d\xC2\xB0", d);
+        }
+      } else {
+        drawDynamicValue(ov_rows[2][1], overviewValueText[2], sizeof(overviewValueText[2]), 0xFFFFFF, "--");
+      }
+      break;
     }
+
     case 3: {
-      if (sensors.coolantValid) snprintf(overviewValueText[3],sizeof(overviewValueText[3]),"%d\xC2\xB0",roundedF(sensors.coolantF10)); else snprintf(overviewValueText[3],sizeof(overviewValueText[3]),"--");
-      lv_obj_set_style_text_color(ov_rows[3][1],sensors.coolantValid?lv_color_hex(colorForCoolant(sensors.coolantF10)):lv_color_white(),0); setDynamicText(ov_rows[3][1],overviewValueText[3]); break;
+      if (sensors.coolantValid) {
+        drawDynamicValue(ov_rows[3][1], overviewValueText[3], sizeof(overviewValueText[3]),
+                         colorForCoolant(sensors.coolantF10),
+                         "%d\xC2\xB0", roundedF(sensors.coolantF10));
+      } else {
+        drawDynamicValue(ov_rows[3][1], overviewValueText[3], sizeof(overviewValueText[3]), 0xFFFFFF, "--");
+      }
+      break;
     }
+
     case 4: {
-      if (sensors.sparkValid) formatIgnitionFixed(overviewValueText[4], sizeof(overviewValueText[4]), sensors.sparkHalfDeg);
-      else snprintf(overviewValueText[4],sizeof(overviewValueText[4]),"--");
-      lv_obj_set_style_text_color(ov_rows[4][1],lv_color_white(),0); setDynamicText(ov_rows[4][1],overviewValueText[4]); break;
+      if (sensors.sparkValid) {
+        formatIgnitionFixed(next, sizeof(next), sensors.sparkHalfDeg);
+        drawDynamicValue(ov_rows[4][1], overviewValueText[4], sizeof(overviewValueText[4]), 0xFFFFFF,
+                         "%s", next);
+      } else {
+        drawDynamicValue(ov_rows[4][1], overviewValueText[4], sizeof(overviewValueText[4]), 0xFFFFFF, "--");
+      }
+      break;
     }
+
     case 5: {
-      if (sensors.batteryValid) { const uint16_t mv=sensors.batteryMv; snprintf(overviewValueText[5],sizeof(overviewValueText[5]),"%u.%uV",(unsigned)(mv/1000),(unsigned)((mv%1000)/100)); lv_obj_set_style_text_color(ov_rows[5][1],lv_color_hex(colorForBattery(mv)),0); }
-      else { snprintf(overviewValueText[5],sizeof(overviewValueText[5]),"--"); lv_obj_set_style_text_color(ov_rows[5][1],lv_color_white(),0); }
-      setDynamicText(ov_rows[5][1],overviewValueText[5]); break;
+      if (sensors.batteryValid) {
+        const uint16_t mv = sensors.batteryMv;
+        drawDynamicValue(ov_rows[5][1], overviewValueText[5], sizeof(overviewValueText[5]),
+                         colorForBattery(mv),
+                         "%u.%uV", (unsigned)(mv / 1000), (unsigned)((mv % 1000) / 100));
+      } else {
+        drawDynamicValue(ov_rows[5][1], overviewValueText[5], sizeof(overviewValueText[5]), 0xFFFFFF, "--");
+      }
+      break;
     }
+
+    default:
+      break;
   }
 }
 
@@ -1947,11 +2089,28 @@ static uint8_t updateDebouncedButton(DebouncedButton &b, bool rawDown, uint32_t 
 }
 
 static bool buttonActionAllowed(DebouncedButton &b, uint32_t now, bool protectRunaway) {
-  if(b.lastActionMs != 0u && (uint32_t)(now-b.lastActionMs)<BUTTON_ACTION_COOLDOWN_MS) return false;
-  if(protectRunaway){
-    if(b.burstActions==0 || (uint32_t)(now-b.burstWindowStartMs)>BUTTON_RUNAWAY_WINDOW_MS){ b.burstWindowStartMs=now; b.burstActions=1; }
-    else if(++b.burstActions>=BUTTON_RUNAWAY_MAX_ACTIONS){ b.runawayLock=true; b.armed=false; DBG_PRINTLN("[BUTTON] LEFT runaway protection engaged"); return false; }
+  if(BUTTON_ACTION_COOLDOWN_MS > 0u &&
+     b.lastActionMs != 0u &&
+     (uint32_t)(now-b.lastActionMs) < BUTTON_ACTION_COOLDOWN_MS) {
+    return false;
   }
+
+  if(protectRunaway){
+    if(b.burstActions==0 || (uint32_t)(now-b.burstWindowStartMs)>BUTTON_RUNAWAY_WINDOW_MS){
+      b.burstWindowStartMs=now;
+      b.burstActions=1;
+    } else if(++b.burstActions>=BUTTON_RUNAWAY_MAX_ACTIONS){
+      // A human can tap quickly, but seven separate page presses inside 0.9 s
+      // is almost certainly a noisy SYS_OUT burst. Fail safe to Home and refuse
+      // more LEFT events until the button input has been cleanly released.
+      b.runawayLock=true;
+      b.armed=false;
+      DBG_PRINTLN("[BUTTON] LEFT runaway detected; returning Home");
+      if(transitionedToGauge && !configModeActive) goHome();
+      return false;
+    }
+  }
+
   b.lastActionMs=now;
   return true;
 }
@@ -1992,12 +2151,11 @@ static void serviceButtons(uint32_t now) {
   if(!readPwrButton(pwr)) return;
   const uint8_t leftEvent=updateDebouncedButton(leftButton,pwr,now);
 
-  // SYS_OUT can move while the PMIC/expander is settling at power-up. Never let
-  // those electrical transitions navigate the UI. LEFT stays hard-locked until
-  // both the gauge is genuinely on-screen and the board has had 12 seconds to
-  // settle. While locked we still sample it, but deliberately disarm actions.
-  const bool leftBootLocked = !transitionedToGauge || configModeActive || now < LEFT_NAV_BOOT_LOCKOUT_MS;
-  if(leftBootLocked){
+  // Never navigate before Home is genuinely on-screen, but do NOT use a timed
+  // navigation lockout. The old 12-second timer made a healthy physical press
+  // feel broken. During boot/reconnect we simply disarm LEFT and remember that
+  // a clean released state is required before navigation can arm.
+  if(!transitionedToGauge || configModeActive){
     leftButton.armed=false;
     leftButton.pressWasArmed=false;
     leftWasBootLocked=true;
@@ -2005,19 +2163,21 @@ static void serviceButtons(uint32_t now) {
   }
 
   if(leftWasBootLocked){
-    // Require a clean released state after the lockout before accepting the
-    // first real press. This prevents a press/noise edge that began during boot
-    // from leaking through as soon as the timer expires.
     leftButton.armed=false;
     leftButton.pressWasArmed=false;
-    leftButton.releaseSinceMs = pwr ? 0u : now;
-    leftWasBootLocked=false;
+
+    // Home is already visible. As soon as SYS_OUT is confirmed released, start
+    // the normal release-rearm timer. This is an ~80 ms electrical qualification,
+    // not a user-facing timeout.
+    if(!pwr && !leftButton.stableDown){
+      leftButton.releaseSinceMs=now;
+      leftWasBootLocked=false;
+    }
     return;
   }
 
-  // LEFT has no long-press meaning, so cycle on the debounced PRESS instead of
-  // waiting for release. That removes the sluggish feel while still producing
-  // exactly one page action per physical press.
+  // LEFT has no long-press meaning. Change pages on the confirmed PRESS, not on
+  // release, so the UI responds as soon as the button is actually pushed.
   if(leftEvent&BUTTON_EVENT_PRESSED){
     if(buttonActionAllowed(leftButton,now,true)) cycleGauge();
   }
@@ -2036,7 +2196,9 @@ void setup() {
   Wire.setClock(400000);
   initPwrButtonExpander();
   loadConfig();
-  selectFirstEnabledPage();
+  // Every power-up/reconnect starts from Home. Saved page settings only decide
+  // what LEFT can cycle through; they never choose the boot page.
+  currentGauge = GAUGE_OVERVIEW;
 
   if (!gfx->begin()) {
     DBG_PRINTLN("[DISPLAY] gfx begin failed");
