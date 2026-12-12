@@ -37,15 +37,15 @@
 static constexpr uint8_t TCA9554_ADDR = 0x20;
 static constexpr uint8_t TCA9554_INPUT_REG = 0x00;
 static constexpr uint8_t TCA9554_PWR_MASK = (1u << 4);
-static constexpr uint32_t BUTTON_DEBOUNCE_MS = 40u;
-static constexpr uint32_t BUTTON_REARM_RELEASE_MS = 80u;
+static constexpr uint32_t BUTTON_DEBOUNCE_MS = 20u;
+static constexpr uint32_t BUTTON_REARM_RELEASE_MS = 20u;
 static constexpr uint32_t BUTTON_ACTION_COOLDOWN_MS = 0u;
 static constexpr uint32_t BUTTON_RUNAWAY_WINDOW_MS = 900u;
 static constexpr uint8_t BUTTON_RUNAWAY_MAX_ACTIONS = 7u;
 static constexpr uint32_t BUTTON_RUNAWAY_UNLOCK_MS = 350u;
 static constexpr uint32_t CONFIG_HOLD_MS = 2500u;
 static constexpr uint32_t INITIAL_SNAPSHOT_TIMEOUT_MS = 3500u;
-static constexpr char GAUGE_FW_VERSION[] = "2026.12.06-r8-stable-input-render-peak";
+static constexpr char GAUGE_FW_VERSION[] = "2026.12.12-r8.1-fast-buttons";
 
 // The ELM327 BLE service. Standard Veepeak/vLinker/most BLE OBD dongles expose
 // data over the 0xFFF0 service (write 0xFFF2 / notify 0xFFF1). We connect to
